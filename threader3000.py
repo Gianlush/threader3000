@@ -7,7 +7,9 @@
 
 import argparse
 import os
+import re
 import socket
+import subprocess
 import sys
 import threading
 from queue import Queue
@@ -17,8 +19,19 @@ DEFAULT_THREADS = 200
 SOCKET_TIMEOUT = 0.30
 LIVE_HOSTS_FILE = "live_hosts.txt"
 
+# Posizioni tipiche di nmap-services (oltre a $NMAPDIR)
+NMAP_SERVICES_PATHS = [
+    "/usr/share/nmap/nmap-services",
+    "/usr/local/share/nmap/nmap-services",
+    "/opt/homebrew/share/nmap/nmap-services",
+    "/opt/local/share/nmap/nmap-services",
+    os.path.expanduser("~/.nmap/nmap-services"),
+    r"C:\Program Files (x86)\Nmap\nmap-services",
+    r"C:\Program Files\Nmap\nmap-services",
+]
+
 DESCRIPTION = """\
-Threader3000 - scanner TCP multi-thread (connect scan, porte 1-65535).
+Threader3000 - scanner TCP multi-thread (connect scan, di default porte 1-65535).
 Al termine propone (e opzionalmente lancia) una scansione nmap mirata
 sulle sole porte trovate aperte.
 """
@@ -40,12 +53,21 @@ GUIDA RAPIDA
     filtrato a livello di rete e la sua scansione viene interrotta.
     Il check non scatta se almeno una porta aperta e' gia' stata trovata.
     Default: disattivato (si scansionano sempre tutte le 65535 porte).
-    ATTENZIONE: le porte vengono testate in ordine crescente, quindi con
-    una soglia bassa (es. 1000) un host con solo porte alte aperte
-    (8080, 3389, 5985...) puo' venire scartato per errore.
+    ATTENZIONE: senza --top-ports le porte vengono testate in ordine
+    crescente, quindi con una soglia bassa (es. 1000) un host con solo
+    porte alte aperte (8080, 3389, 5985...) puo' venire scartato per errore.
+    Con --top-ports l'ordine e' per frequenza e il rischio e' molto minore.
     Al momento dell'interruzione viene mostrato il dettaglio rifiutate
     (RST, host raggiungibile) / timeout (nessuna risposta, tipico di firewall
     o host spento), utile per distinguere i due casi.
+
+  Top ports (--top-ports)
+    Scansiona solo le N porte TCP piu' frequenti, come nmap --top-ports.
+    Default: tutte le porte 1-65535. Le porte vengono testate in ordine di
+    frequenza decrescente. La lista viene presa da nmap stesso (scansione
+    lampo di 127.0.0.1 per ottenere l'insieme esatto) e ordinata con il file
+    nmap-services ($NMAPDIR o percorsi standard). Se nmap non e' nel PATH
+    usa direttamente nmap-services; se manca anche quello, errore.
 
   Output (-o)
     Nome della cartella e prefisso dei file nmap (-oA). Se omesso: nome del
@@ -60,6 +82,7 @@ ESEMPI
   {prog} -i 10.10.10.5
   {prog} -i targets.txt
   {prog} -i targets.txt -t 500 -c 1000 -o clienteX_internal
+  {prog} -i targets.txt --top-ports 1000 -c 200
 """
 
 
@@ -91,6 +114,10 @@ def build_parser():
         "-c", "--max-closed", type=positive_int, default=None, metavar="N",
         help="interrompe la scansione di un host dopo N porte non aperte senza "
              "alcuna porta aperta trovata (default: disattivato)")
+    parser.add_argument(
+        "--top-ports", type=positive_int, default=None, metavar="N",
+        help="scansiona solo le N porte TCP piu' frequenti (come nmap --top-ports), "
+             "in ordine di frequenza (default: tutte le porte 1-65535)")
     parser.add_argument(
         "-o", "--output", default=None, metavar="NOME",
         help="nome di cartella/file di output (default: nome file di input o IP)")
@@ -131,6 +158,107 @@ def load_targets(user_input):
     return targets, from_file, label
 
 
+def load_tcp_frequencies():
+    """
+    Legge nmap-services e ritorna {porta: frequenza} per le sole porte TCP
+    (ordine del dict = ordine del file), oppure None se il file non si trova.
+    """
+    candidates = []
+    nmapdir = os.environ.get("NMAPDIR")
+    if nmapdir:
+        candidates.append(os.path.join(nmapdir, "nmap-services"))
+    candidates += NMAP_SERVICES_PATHS
+
+    path = next((c for c in candidates if os.path.isfile(c)), None)
+    if not path:
+        return None
+
+    freq = {}
+    try:
+        with open(path, "r", errors="ignore") as f:
+            for line in f:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    port_s, proto = parts[1].split("/")
+                    if proto != "tcp":
+                        continue
+                    port = int(port_s)
+                    fr = float(parts[2])
+                except ValueError:
+                    continue
+                if port not in freq or fr > freq[port]:
+                    freq[port] = fr
+    except OSError:
+        return None
+    return freq or None
+
+
+def ports_from_nmap(n):
+    """
+    Chiede a nmap stesso quali sono le N top ports TCP: scansione lampo di
+    127.0.0.1 con -v -oG -, la riga '# Ports scanned: TCP(N;...)' elenca
+    l'insieme esatto. Ritorna lista ordinata numericamente, o None.
+    """
+    cmd = ["nmap", "-v", "-sT", "-Pn", "-n", "--top-ports", str(n),
+           "-oG", "-", "127.0.0.1"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    m = re.search(r"Ports scanned:\s*TCP\(\d+;([^)]*)\)", out)
+    if not m:
+        return None
+
+    ports = []
+    try:
+        for part in m.group(1).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                ports.extend(range(int(a), int(b) + 1))
+            else:
+                ports.append(int(part))
+    except ValueError:
+        return None
+    return sorted(set(ports)) or None
+
+
+def get_top_ports(n):
+    """
+    Ritorna (porte, descrizione sorgente), con le porte in ordine di
+    frequenza decrescente quando nmap-services e' disponibile.
+    (None, None) se non si riesce a ottenere la lista.
+    """
+    if n >= 65535:
+        return list(range(1, 65536)), "all ports"
+
+    freq = load_tcp_frequencies()
+    ports = ports_from_nmap(n)
+
+    if ports is not None:
+        if freq:
+            # sort stabile: a pari frequenza resta l'ordine numerico
+            ports.sort(key=lambda p: -freq.get(p, 0.0))
+            return ports, "nmap, ordered by frequency (nmap-services)"
+        return ports, "nmap, numeric order (nmap-services not found)"
+
+    if freq:
+        ports = sorted(freq, key=lambda p: -freq[p])[:n]
+        if len(ports) < n:
+            print("[!] nmap-services contiene solo {} porte TCP, ne uso {}".format(
+                len(ports), len(ports)))
+        return ports, "nmap-services, ordered by frequency (nmap not usable)"
+
+    return None, None
+
+
 class HostState:
     """Stato di scansione di un singolo host (condiviso tra i thread)."""
 
@@ -169,6 +297,16 @@ def run_scan(args):
 
     label = args.output if args.output else default_label
 
+    # Lista delle porte da scansionare (in ordine di test)
+    if args.top_ports:
+        scan_ports, ports_source = get_top_ports(args.top_ports)
+        if not scan_ports:
+            print("\n[-]Impossibile ottenere la lista delle top ports: nmap non utilizzabile "
+                  "e nmap-services non trovato (prova a impostare NMAPDIR)[-]\n")
+            sys.exit(1)
+    else:
+        scan_ports, ports_source = list(range(1, 65536)), "all ports"
+
     print("-" * 60)
     if from_file:
         print("Scanning {} targets from file {}".format(len(targets), args.input))
@@ -178,6 +316,11 @@ def run_scan(args):
         args.threads,
         args.max_closed if args.max_closed else "disabled",
         label))
+    if args.top_ports:
+        print("Ports: top {} TCP ({} ports) - source: {}".format(
+            args.top_ports, len(scan_ports), ports_source))
+    else:
+        print("Ports: 1-65535")
     print("Time started: " + str(datetime.now()))
     print("-" * 60)
     t1 = datetime.now()
@@ -240,7 +383,7 @@ def run_scan(args):
                 print("\n[{}/{}] Target {} ({})".format(idx, len(targets), orig, ip))
         st = HostState()
         states[ip] = st
-        for port in range(1, 65536):
+        for port in scan_ports:
             q.put((ip, port, st))
         q.join()
 
