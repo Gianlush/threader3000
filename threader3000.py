@@ -8,6 +8,7 @@
 import argparse
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -78,6 +79,15 @@ GUIDA RAPIDA
 
   Nmap
     Il comando suggerito e' sempre: nmap -p<porte> -sV -sC -T5 -Pn --open ...
+
+  Proxychains
+    Se lo script viene lanciato con proxychains (proxychains -q {prog} ...)
+    viene rilevato in automatico (LD_PRELOAD): il comando nmap suggerito
+    diventa "proxychains -q nmap -p<porte> -sT -sV ..." (-sT = connect scan,
+    l'unico che passa dal proxy) e a nmap si passa il target originale
+    invece dell'IP risolto. Nessuna opzione da impostare.
+    Con il proxy le risposte sono piu' lente: se mancano porte aperte
+    riduci -t.
 
 ESEMPI
   {prog} -i 10.10.10.5
@@ -268,6 +278,35 @@ def get_top_ports(n):
     return None, None
 
 
+def detect_proxychains():
+    """
+    True se il processo gira sotto proxychains (proxychains-ng / proxychains).
+    proxychains inietta la sua libreria con LD_PRELOAD (Linux) o
+    DYLD_INSERT_LIBRARIES (macOS); come controprova si guarda anche
+    /proc/self/maps. Non funziona su Windows (proxychains non esiste li').
+    """
+    for var in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+        if "proxychains" in os.environ.get(var, "").lower():
+            return True
+    try:
+        with open("/proc/self/maps", "r") as f:
+            return any("libproxychains" in line for line in f)
+    except OSError:
+        return False
+
+
+def proxychains_binary():
+    """
+    Nome reale del comando da eseguire: proxychains4 o proxychains, a seconda
+    di quale e' nel PATH. Serve solo per l'esecuzione: a schermo si stampa
+    sempre "proxychains".
+    """
+    for name in ("proxychains4", "proxychains"):
+        if shutil.which(name):
+            return name
+    return "proxychains"
+
+
 class HostState:
     """Stato di scansione di un singolo host (condiviso tra i thread)."""
 
@@ -332,6 +371,12 @@ def run_scan(args):
             args.top_ports, len(scan_ports), ports_source, res_time.total_seconds()))
     else:
         print("Ports: 1-65535")
+    proxied = detect_proxychains()
+    if proxied:
+        print("[proxychains] rilevato: scansione tramite proxy, il comando nmap "
+              "suggerito usera' proxychains + -sT")
+        print("[proxychains] i tempi di risposta aumentano: se vedi falsi negativi "
+              "riduci -t (es. -t 20)")
     print("Time started: " + str(datetime.now()))
     print("-" * 60)
     t1 = datetime.now()
@@ -421,15 +466,30 @@ def run_scan(args):
 
     all_ports = sorted({p for st in states.values() for p in st.open_ports})
     ports_str = ",".join(map(str, all_ports))
-    live_ips = [ip for _, ip in targets if states[ip].open_ports]
+    # Sotto proxychains con proxy_dns gethostbyname() restituisce IP fittizi
+    # (224.x.x.x) validi solo dentro questo processo: a nmap, che e' un altro
+    # processo, si passa quindi il target originale e non l'IP risolto.
+    nmap_target = (lambda orig, ip: orig) if proxied else (lambda orig, ip: ip)
+    live_ips = [nmap_target(o, ip) for o, ip in targets if states[ip].open_ports]
 
-    # Comando nmap suggerito (--open sempre presente)
+    # Comando nmap suggerito (--open sempre presente).
+    # Con proxychains: prefisso proxychains + -sT (connect scan; i SYN scan
+    # usano raw socket e non passerebbero dal proxy)
+    prefix = "proxychains -q " if proxied else ""
+    scan_type = "-sT " if proxied else ""
     if from_file:
-        nmap = "nmap -p{ports} -sV -sC -T5 -Pn -oA {label} --open -iL {lf}".format(
-            ports=ports_str, label=label, lf=LIVE_HOSTS_FILE)
+        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {label} --open -iL {lf}".format(
+            pre=prefix, ports=ports_str, st=scan_type, label=label, lf=LIVE_HOSTS_FILE)
     else:
-        nmap = "nmap -p{ports} -sV -sC -T5 -Pn -oA {label} --open {ip}".format(
-            ports=ports_str, label=label, ip=targets[0][1])
+        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {label} --open {ip}".format(
+            pre=prefix, ports=ports_str, st=scan_type, label=label,
+            ip=nmap_target(*targets[0]))
+
+    # Comando eseguito davvero: identico a quello mostrato, ma con il nome reale
+    # del binario proxychains trovato nel PATH
+    nmap_run = nmap
+    if proxied:
+        nmap_run = proxychains_binary() + nmap[len("proxychains"):]
 
     if not all_ports:
         print("[!] Nessuna porta aperta trovata: nessuna scansione nmap suggerita")
@@ -455,7 +515,7 @@ def run_scan(args):
     if from_file:
         with open(LIVE_HOSTS_FILE, "w") as f:
             f.write("\n".join(live_ips) + "\n")
-    os.system(nmap)
+    os.system(nmap_run)
     print("-" * 60)
     print("Combined scan completed in " + str(datetime.now() - t1))
 
