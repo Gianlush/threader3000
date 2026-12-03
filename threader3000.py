@@ -64,10 +64,11 @@ GUIDA RAPIDA
   Top ports (--top-ports)
     Scansiona solo le N porte TCP piu' frequenti, come nmap --top-ports.
     Default: tutte le porte 1-65535. Le porte vengono testate in ordine di
-    frequenza decrescente. La lista viene presa da nmap stesso (scansione
-    lampo di 127.0.0.1 per ottenere l'insieme esatto) e ordinata con il file
-    nmap-services ($NMAPDIR o percorsi standard). Se nmap non e' nel PATH
-    usa direttamente nmap-services; se manca anche quello, errore.
+    frequenza decrescente. La lista viene letta dal file nmap-services di
+    nmap ($NMAPDIR o percorsi standard): e' istantanea e coincide con
+    l'insieme scelto da nmap --top-ports. Se nmap-services non si trova,
+    la lista viene chiesta a nmap stesso (scansione lampo di 127.0.0.1);
+    se manca anche nmap, errore.
 
   Output (-o)
     Nome della cartella e prefisso dei file nmap (-oA). Se omesso: nome del
@@ -76,7 +77,7 @@ GUIDA RAPIDA
     host che hanno almeno una porta aperta, usato da nmap -iL.
 
   Nmap
-    Il comando suggerito e' sempre: nmap -p<porte> -sV -sC -T4 -Pn --open ...
+    Il comando suggerito e' sempre: nmap -p<porte> -sV -sC -T5 -Pn --open ...
 
 ESEMPI
   {prog} -i 10.10.10.5
@@ -240,6 +241,14 @@ def get_top_ports(n):
         return list(range(1, 65536)), "all ports"
 
     freq = load_tcp_frequencies()
+
+    # Via principale: nmap-services letto direttamente (istantaneo, nessun processo).
+    # L'insieme coincide con quello di nmap --top-ports (verificato con nmap 7.94).
+    if freq and len(freq) >= n:
+        ports = sorted(freq, key=lambda p: -freq[p])[:n]
+        return ports, "nmap-services, ordered by frequency"
+
+    # Ripiego: chiede la lista a nmap stesso
     ports = ports_from_nmap(n)
 
     if ports is not None:
@@ -299,7 +308,9 @@ def run_scan(args):
 
     # Lista delle porte da scansionare (in ordine di test)
     if args.top_ports:
+        t_res = datetime.now()
         scan_ports, ports_source = get_top_ports(args.top_ports)
+        res_time = datetime.now() - t_res
         if not scan_ports:
             print("\n[-]Impossibile ottenere la lista delle top ports: nmap non utilizzabile "
                   "e nmap-services non trovato (prova a impostare NMAPDIR)[-]\n")
@@ -317,8 +328,8 @@ def run_scan(args):
         args.max_closed if args.max_closed else "disabled",
         label))
     if args.top_ports:
-        print("Ports: top {} TCP ({} ports) - source: {}".format(
-            args.top_ports, len(scan_ports), ports_source))
+        print("Ports: top {} TCP ({} ports) - source: {} (resolved in {:.2f}s)".format(
+            args.top_ports, len(scan_ports), ports_source, res_time.total_seconds()))
     else:
         print("Ports: 1-65535")
     print("Time started: " + str(datetime.now()))
@@ -345,9 +356,9 @@ def run_scan(args):
             if is_open:
                 st.open_ports.append(port)
                 if from_file:
-                    print("{}: port {} is open".format(ip, port))
+                    print("{}: port {} is open".format(ip, port), flush=True)
                 else:
-                    print("Port {} is open".format(port))
+                    print("Port {} is open".format(port), flush=True)
                 return
             if refused:
                 st.refused += 1
@@ -359,7 +370,7 @@ def run_scan(args):
                 st.aborted.set()
                 print("[!] {}: {} closed/filtered ports and no open ones "
                       "(refused={}, timeout/other={}), skipping host".format(
-                          ip, st.non_open, st.refused, st.filtered))
+                          ip, st.non_open, st.refused, st.filtered), flush=True)
 
     def threader():
         while True:
@@ -414,10 +425,10 @@ def run_scan(args):
 
     # Comando nmap suggerito (--open sempre presente)
     if from_file:
-        nmap = "nmap -p{ports} -sV -sC -T4 -Pn -oA {label} --open -iL {lf}".format(
+        nmap = "nmap -p{ports} -sV -sC -T5 -Pn -oA {label} --open -iL {lf}".format(
             ports=ports_str, label=label, lf=LIVE_HOSTS_FILE)
     else:
-        nmap = "nmap -p{ports} -sV -sC -T4 -Pn -oA {label} --open {ip}".format(
+        nmap = "nmap -p{ports} -sV -sC -T5 -Pn -oA {label} --open {ip}".format(
             ports=ports_str, label=label, ip=targets[0][1])
 
     if not all_ports:
