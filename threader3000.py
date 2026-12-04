@@ -38,45 +38,6 @@ sulle sole porte trovate aperte.
 """
 
 EPILOG = """\
-GUIDA RAPIDA
-  Input (-i)
-    Un IP/hostname singolo oppure il path di un file con un target per riga
-    (righe vuote e righe che iniziano con '#' ignorate, duplicati eliminati).
-    Se -i e' un file il comando nmap suggerito usa -iL, come nmap.
-
-  Thread (-t)
-    Numero di thread concorrenti del connect scan. Default: {threads}.
-    Piu' thread = scan piu' veloce ma piu' rumoroso/instabile su reti lente.
-
-  Soglia porte chiuse (-c)
-    Se per un host sono state testate N porte NON aperte (chiuse o filtrate)
-    senza trovarne neanche una aperta, l'host viene considerato down o
-    filtrato a livello di rete e la sua scansione viene interrotta.
-    Il check non scatta se almeno una porta aperta e' gia' stata trovata.
-    Default: disattivato (si scansionano sempre tutte le 65535 porte).
-    ATTENZIONE: senza --top-ports le porte vengono testate in ordine
-    crescente, quindi con una soglia bassa (es. 1000) un host con solo
-    porte alte aperte (8080, 3389, 5985...) puo' venire scartato per errore.
-    Con --top-ports l'ordine e' per frequenza e il rischio e' molto minore.
-    Al momento dell'interruzione viene mostrato il dettaglio rifiutate
-    (RST, host raggiungibile) / timeout (nessuna risposta, tipico di firewall
-    o host spento), utile per distinguere i due casi.
-
-  Top ports (--top-ports)
-    Scansiona solo le N porte TCP piu' frequenti, come nmap --top-ports.
-    Default: tutte le porte 1-65535. Le porte vengono testate in ordine di
-    frequenza decrescente. La lista viene letta dal file nmap-services di
-    nmap ($NMAPDIR o percorsi standard): e' istantanea e coincide con
-    l'insieme scelto da nmap --top-ports. Se nmap-services non si trova,
-    la lista viene chiesta a nmap stesso (scansione lampo di 127.0.0.1);
-    se manca anche nmap, errore.
-
-  Output (-o)
-    Nome della cartella e prefisso dei file nmap (-oA). Se omesso: nome del
-    file di input senza estensione (con -i file) oppure l'IP/host (con -i singolo).
-    In modalita' file, nella cartella viene scritto anche {live} con i soli
-    host che hanno almeno una porta aperta, usato da nmap -iL.
-
   Nmap
     Il comando suggerito e' sempre: nmap -p<porte> -sV -sC -T5 -Pn --open ...
 
