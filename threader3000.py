@@ -315,6 +315,9 @@ def run_scan(args):
         sys.exit(1)
 
     label = args.output if args.output else default_label
+    # label = cartella di output (puo' contenere sottocartelle, es. nmap/10.0.0.1);
+    # out_name = solo il nome base, usato per -oA perche' nmap parte DENTRO la cartella
+    out_name = os.path.basename(os.path.normpath(label)) or label
 
     # Lista delle porte da scansionare (in ordine di test)
     if args.top_ports:
@@ -449,11 +452,11 @@ def run_scan(args):
     prefix = "proxychains -q " if proxied else ""
     scan_type = "-sT " if proxied else ""
     if from_file:
-        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {label} --open -iL {lf}".format(
-            pre=prefix, ports=ports_str, st=scan_type, label=label, lf=LIVE_HOSTS_FILE)
+        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {out} --open -iL {lf}".format(
+            pre=prefix, ports=ports_str, st=scan_type, out=out_name, lf=LIVE_HOSTS_FILE)
     else:
-        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {label} --open {ip}".format(
-            pre=prefix, ports=ports_str, st=scan_type, label=label,
+        nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {out} --open {ip}".format(
+            pre=prefix, ports=ports_str, st=scan_type, out=out_name,
             ip=nmap_target(*targets[0]))
 
     # Comando eseguito davvero: identico a quello mostrato, ma con il nome reale
@@ -480,7 +483,7 @@ def run_scan(args):
             return
 
     try:
-        os.mkdir(label)
+        os.makedirs(label)
         os.chdir(label)
     except FileExistsError as e:
         print(e)
