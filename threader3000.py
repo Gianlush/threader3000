@@ -38,8 +38,13 @@ sulle sole porte trovate aperte.
 """
 
 EPILOG = """\
+GUIDA RAPIDA
   Nmap
     Il comando suggerito e' sempre: nmap -p<porte> -sV -sC -T5 -Pn --open ...
+    Al termine viene chiesta conferma prima di lanciarlo; con -f (--force)
+    parte subito senza chiedere, utile per script e esecuzioni non presidiate.
+    Se non e' stata trovata nessuna porta aperta, nmap non viene lanciato
+    neanche con -f.
 
   Proxychains
     Se lo script viene lanciato con proxychains (proxychains -q {prog} ...)
@@ -55,6 +60,7 @@ ESEMPI
   {prog} -i targets.txt
   {prog} -i targets.txt -t 500 -c 1000 -o clienteX_internal
   {prog} -i targets.txt --top-ports 1000 -c 200
+  {prog} -i targets.txt --top-ports 1000 -f
 """
 
 
@@ -93,6 +99,10 @@ def build_parser():
     parser.add_argument(
         "-o", "--output", default=None, metavar="NOME",
         help="nome di cartella/file di output (default: nome file di input o IP)")
+    parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="lancia la scansione nmap suggerita al termine senza chiedere conferma "
+             "(default: chiede conferma)")
     return parser
 
 
@@ -462,9 +472,12 @@ def run_scan(args):
     print("*" * 60)
 
     # Nmap Integration: unica domanda, poi lo script termina
-    answer = input("Run the suggested Nmap scan? [y/N]: ").strip().lower()
-    if answer not in ("y", "yes", "s", "si", "sì"):
-        return
+    if args.force:
+        print("[-f] Avvio automatico della scansione nmap suggerita")
+    else:
+        answer = input("Run the suggested Nmap scan? [y/N]: ").strip().lower()
+        if answer not in ("y", "yes", "s", "si", "sì"):
+            return
 
     try:
         os.mkdir(label)
