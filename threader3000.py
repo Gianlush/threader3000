@@ -8,6 +8,7 @@
 import argparse
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -316,7 +317,7 @@ def run_scan(args):
 
     label = args.output if args.output else default_label
     # label = cartella di output (puo' contenere sottocartelle, es. nmap/10.0.0.1);
-    # out_name = solo il nome base, usato per -oA perche' nmap parte DENTRO la cartella
+    # out_name = nome base dei file nmap: finiscono in <label>/<out_name>.{nmap,gnmap,xml}
     out_name = os.path.basename(os.path.normpath(label)) or label
 
     # Lista delle porte da scansionare (in ordine di test)
@@ -451,12 +452,16 @@ def run_scan(args):
     # usano raw socket e non passerebbero dal proxy)
     prefix = "proxychains -q " if proxied else ""
     scan_type = "-sT " if proxied else ""
+    # Percorsi relativi alla directory di lancio (nessun chdir): il comando
+    # mostrato e' identico a quello eseguito e si puo' copiare e lanciare a mano
+    out_path = shlex.quote(os.path.join(label, out_name))
+    live_path = os.path.join(label, LIVE_HOSTS_FILE)
     if from_file:
         nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {out} --open -iL {lf}".format(
-            pre=prefix, ports=ports_str, st=scan_type, out=out_name, lf=LIVE_HOSTS_FILE)
+            pre=prefix, ports=ports_str, st=scan_type, out=out_path, lf=shlex.quote(live_path))
     else:
         nmap = "{pre}nmap -p{ports} {st}-sV -sC -T5 -Pn -oA {out} --open {ip}".format(
-            pre=prefix, ports=ports_str, st=scan_type, out=out_name,
+            pre=prefix, ports=ports_str, st=scan_type, out=out_path,
             ip=nmap_target(*targets[0]))
 
     # Comando eseguito davvero: identico a quello mostrato, ma con il nome reale
@@ -484,13 +489,12 @@ def run_scan(args):
 
     try:
         os.makedirs(label)
-        os.chdir(label)
     except FileExistsError as e:
         print(e)
         sys.exit(1)
 
     if from_file:
-        with open(LIVE_HOSTS_FILE, "w") as f:
+        with open(live_path, "w") as f:
             f.write("\n".join(live_ips) + "\n")
     os.system(nmap_run)
     print("-" * 60)
