@@ -6,6 +6,7 @@
 # Licensed under GNU GPLv3 Standards.  https://www.gnu.org/licenses/gpl-3.0.en.html
 
 import argparse
+import errno
 import os
 import re
 import shlex
@@ -14,12 +15,25 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+from collections import Counter
 from queue import Queue
 from datetime import datetime
 
 DEFAULT_THREADS = 200
 SOCKET_TIMEOUT = 0.30
 LIVE_HOSTS_FILE = "live_hosts.txt"
+
+# Retry: Linux ritrasmette il SYN dopo ~1s, quindi con il timeout del primo
+# passaggio (0.3s) un solo SYN perso basta a "perdere" una porta aperta.
+# Il retry usa un timeout piu' lungo cosi' una ritrasmissione puo' arrivare.
+RETRY_TIMEOUT_FACTOR = 3
+RETRY_MIN_TIMEOUT = 1.5
+
+# Errori che indicano risorse locali esaurite (non un problema del target)
+RESOURCE_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM,
+                   errno.EADDRNOTAVAIL}
+UNREACH_ERRNOS = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN}
 
 # Posizioni tipiche di nmap-services (oltre a $NMAPDIR)
 NMAP_SERVICES_PATHS = [
@@ -62,7 +76,28 @@ ESEMPI
   {prog} -i targets.txt -t 500 -c 1000 -o clienteX_internal
   {prog} -i targets.txt --top-ports 1000 -c 200
   {prog} -i targets.txt --top-ports 1000 -f
+  {prog} -i targets.txt -t 300 --timeout 1 -r 2
 """
+
+
+def non_negative_int(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("deve essere un numero intero")
+    if n < 0:
+        raise argparse.ArgumentTypeError("deve essere >= 0")
+    return n
+
+
+def positive_float(value):
+    try:
+        x = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("deve essere un numero")
+    if x <= 0:
+        raise argparse.ArgumentTypeError("deve essere > 0")
+    return x
 
 
 def positive_int(value):
@@ -89,6 +124,15 @@ def build_parser():
     parser.add_argument(
         "-t", "--threads", type=positive_int, default=DEFAULT_THREADS, metavar="N",
         help="numero di thread per la scansione (default: %(default)s)")
+    parser.add_argument(
+        "--timeout", type=positive_float, default=SOCKET_TIMEOUT, metavar="SEC",
+        help="timeout di connessione per porta, in secondi (default: %(default)s). "
+             "Alzalo su VPN/proxy o reti lente")
+    parser.add_argument(
+        "-r", "--retries", type=non_negative_int, default=1, metavar="N",
+        help="quante volte ri-testare le porte andate in timeout o in errore, con "
+             "timeout piu' lungo, per recuperare porte aperte perse. 0 = disattivato "
+             "(default: %(default)s)")
     parser.add_argument(
         "-c", "--max-closed", type=positive_int, default=None, metavar="N",
         help="interrompe la scansione di un host dopo N porte non aperte senza "
@@ -279,22 +323,64 @@ def proxychains_binary():
     return "proxychains"
 
 
+def try_connect(ip, port, timeout):
+    """
+    Un tentativo di connessione. Ritorna (esito, dettaglio):
+      open      porta aperta
+      refused   RST: porta chiusa, host raggiungibile (esito definitivo)
+      timeout   nessuna risposta: filtrata OPPURE SYN perso/in ritardo
+      unreach   rete/host irraggiungibile (ICMP)
+      resource  risorse locali esaurite (file aperti, porte effimere, buffer)
+      other     qualsiasi altro errore
+    Non solleva mai eccezioni: un errore non deve poter far morire il thread
+    ne' far sparire la porta in silenzio.
+    """
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect((ip, port))
+        return "open", None
+    except ConnectionRefusedError:
+        return "refused", None
+    except (socket.timeout, TimeoutError):
+        return "timeout", None
+    except OSError as e:
+        name = errno.errorcode.get(e.errno, type(e).__name__)
+        if e.errno in RESOURCE_ERRNOS:
+            time.sleep(0.05)   # lascia respirare il sistema prima del prossimo tentativo
+            return "resource", name
+        if e.errno in UNREACH_ERRNOS:
+            return "unreach", name
+        return "other", name
+    except Exception as e:
+        return "other", type(e).__name__
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 class HostState:
     """Stato di scansione di un singolo host (condiviso tra i thread)."""
 
     def __init__(self):
         self.open_ports = []
         self.refused = 0     # RST: porta chiusa, host raggiungibile
-        self.filtered = 0    # timeout / unreachable: nessuna risposta utile
+        # porta -> (esito, dettaglio) per i tentativi NON conclusivi:
+        # timeout, irraggiungibile, errori locali. Sono le candidate al retry.
+        self.inconc = {}
+        self.recovered = 0   # porte aperte perse al primo passaggio e recuperate dal retry
         self.aborted = threading.Event()
 
     @property
     def non_open(self):
-        return self.refused + self.filtered
+        return self.refused + len(self.inconc)
 
 
 def run_scan(args):
-    socket.setdefaulttimeout(SOCKET_TIMEOUT)
     lock = threading.Lock()
     states = {}
 
@@ -320,6 +406,28 @@ def run_scan(args):
     # out_name = nome base dei file nmap: finiscono in <label>/<out_name>.{nmap,gnmap,xml}
     out_name = os.path.basename(os.path.normpath(label)) or label
 
+    # Ogni thread tiene aperto un socket: servono almeno ~thread+64 file descriptor.
+    # Se il limite (ulimit -n) e' piu' basso lo si alza fin dove il sistema permette,
+    # altrimenti si riducono i thread invece di perdere porte in silenzio.
+    n_threads = args.threads
+    fd_note = None
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        need = n_threads + 64
+        if soft != resource.RLIM_INFINITY and soft < need:
+            new_soft = need if hard == resource.RLIM_INFINITY else min(need, hard)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+            fd_note = "[i] ulimit -n alzato da {} a {}".format(soft, new_soft)
+            soft = new_soft
+        if soft != resource.RLIM_INFINITY and soft < need:
+            n_threads = max(10, soft - 64)
+            fd_note = ("[!] ulimit -n = {} troppo basso per {} thread: uso {} thread "
+                       "(alza il limite con 'ulimit -n {}' per usarne di piu')").format(
+                           soft, args.threads, n_threads, need)
+    except (ImportError, ValueError, OSError):
+        pass
+
     # Lista delle porte da scansionare (in ordine di test)
     if args.top_ports:
         t_res = datetime.now()
@@ -337,10 +445,12 @@ def run_scan(args):
         print("Scanning {} targets from file {}".format(len(targets), args.input))
     else:
         print("Scanning target " + targets[0][1])
-    print("Threads: {}  |  Max closed ports: {}  |  Output: {}".format(
-        args.threads,
+    print("Threads: {}  |  Timeout: {}s  |  Retries: {}  |  Max closed ports: {}  |  Output: {}".format(
+        n_threads, args.timeout, args.retries,
         args.max_closed if args.max_closed else "disabled",
         label))
+    if fd_note:
+        print(fd_note)
     if args.top_ports:
         print("Ports: top {} TCP ({} ports) - source: {} (resolved in {:.2f}s)".format(
             args.top_ports, len(scan_ports), ports_source, res_time.total_seconds()))
@@ -356,57 +466,103 @@ def run_scan(args):
     print("-" * 60)
     t1 = datetime.now()
 
-    def portscan(ip, port, st):
+    def portscan(ip, port, st, timeout, sem, is_retry):
         if st.aborted.is_set():
             return
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        is_open = False
-        refused = False
+        if sem is not None:
+            sem.acquire()
         try:
-            s.connect((ip, port))
-            is_open = True
-        except ConnectionRefusedError:
-            refused = True
-        except OSError:  # timeout, host/network unreachable, ...
-            pass
+            kind, detail = try_connect(ip, port, timeout)
         finally:
-            s.close()
+            if sem is not None:
+                sem.release()
 
         with lock:
-            if is_open:
+            if kind == "open":
+                st.inconc.pop(port, None)
                 st.open_ports.append(port)
+                tag = " (found on retry)" if is_retry else ""
+                if is_retry:
+                    st.recovered += 1
                 if from_file:
-                    print("{}: port {} is open".format(ip, port), flush=True)
+                    print("{}: port {} is open{}".format(ip, port, tag), flush=True)
                 else:
-                    print("Port {} is open".format(port), flush=True)
+                    print("Port {} is open{}".format(port, tag), flush=True)
                 return
-            if refused:
+            if kind == "refused":
+                if is_retry:
+                    st.inconc.pop(port, None)
                 st.refused += 1
             else:
-                st.filtered += 1
+                st.inconc[port] = (kind, detail)
+            if is_retry:
+                return
             if (args.max_closed and not st.open_ports
                     and st.non_open >= args.max_closed
                     and not st.aborted.is_set()):
                 st.aborted.set()
                 print("[!] {}: {} closed/filtered ports and no open ones "
                       "(refused={}, timeout/other={}), skipping host".format(
-                          ip, st.non_open, st.refused, st.filtered), flush=True)
+                          ip, st.non_open, st.refused, len(st.inconc)), flush=True)
 
     def threader():
         while True:
-            ip, port, st = q.get()
+            item = q.get()
             try:
-                portscan(ip, port, st)
+                portscan(*item)
+            except Exception as e:  # il worker non deve mai morire
+                with lock:
+                    item[2].inconc[item[1]] = ("other", type(e).__name__)
             finally:
                 q.task_done()
 
     q = Queue()
 
     # Pool di thread creato una sola volta e riusato per tutti gli host
-    for _ in range(args.threads):
+    for _ in range(n_threads):
         t = threading.Thread(target=threader)
         t.daemon = True
         t.start()
+
+    def run_pass(ip, st, ports, timeout, sem=None, is_retry=False):
+        for port in ports:
+            q.put((ip, port, st, timeout, sem, is_retry))
+        q.join()
+
+    def retry_host(ip, st):
+        """Ri-testa timeout ed errori con timeout piu' lungo (copre la ritrasmissione del SYN)."""
+        if args.retries < 1 or st.aborted.is_set():
+            return
+        retry_timeout = max(args.timeout * RETRY_TIMEOUT_FACTOR, RETRY_MIN_TIMEOUT)
+        for attempt in range(1, args.retries + 1):
+            todo = sorted(p for p, (k, _) in st.inconc.items()
+                          if k in ("timeout", "resource", "other"))
+            if not todo:
+                return
+            # se ci sono stati errori di risorse locali meno concorrenza, altrimenti si ripeterebbero
+            had_resource = any(k == "resource" for k, _ in st.inconc.values())
+            conc = max(10, n_threads // 4) if had_resource else n_threads
+            sem = threading.BoundedSemaphore(conc)
+            est = len(todo) * retry_timeout / max(1, conc)
+            with lock:
+                print("[retry {}/{}] {}: re-testing {} ports (timeout {:.1f}s, up to ~{:.0f}s)".format(
+                    attempt, args.retries, ip, len(todo), retry_timeout, est), flush=True)
+            run_pass(ip, st, todo, retry_timeout, sem, True)
+
+    def print_stats(ip, st):
+        kinds = Counter(k for k, _ in st.inconc.values())
+        errs = kinds["resource"] + kinds["other"]
+        print("[stats] {}: open={} closed={} timeout={} unreachable={} error={}".format(
+            ip, len(st.open_ports), st.refused, kinds["timeout"], kinds["unreach"], errs))
+        if errs:
+            names = Counter(d for k, d in st.inconc.values() if k in ("resource", "other"))
+            print("[!] {}: {} ports could NOT be tested ({}): results are INCOMPLETE. "
+                  "Lower -t or raise ulimit -n".format(
+                      ip, errs, ", ".join("{} x{}".format(n, c) for n, c in names.items())))
+        if st.recovered:
+            print("[!] {}: {} open ports were lost in the first pass and recovered by the retry: "
+                  "the link/proxy drops or delays connections. Lower -t and/or raise --timeout".format(
+                      ip, st.recovered))
 
     for idx, (orig, ip) in enumerate(targets, 1):
         if from_file:
@@ -414,9 +570,9 @@ def run_scan(args):
                 print("\n[{}/{}] Target {} ({})".format(idx, len(targets), orig, ip))
         st = HostState()
         states[ip] = st
-        for port in scan_ports:
-            q.put((ip, port, st))
-        q.join()
+        run_pass(ip, st, scan_ports, args.timeout)
+        retry_host(ip, st)
+        print_stats(ip, st)
 
     t2 = datetime.now()
     print("Port scan completed in " + str(t2 - t1))
@@ -483,7 +639,11 @@ def run_scan(args):
     if args.force:
         print("[-f] Avvio automatico della scansione nmap suggerita")
     else:
-        answer = input("Run the suggested Nmap scan? [y/N]: ").strip().lower()
+        try:
+            answer = input("Run the suggested Nmap scan? [y/N]: ").strip().lower()
+        except EOFError:   # stdin non interattivo e niente -f: non lanciare nmap
+            print()
+            return
         if answer not in ("y", "yes", "s", "si", "sì"):
             return
 
